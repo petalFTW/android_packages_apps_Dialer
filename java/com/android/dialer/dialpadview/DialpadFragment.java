@@ -26,11 +26,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.Resources;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioManager;
+import android.media.AudioAttributes;
+import android.media.SoundPool;
 import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.Bundle;
@@ -119,6 +122,7 @@ public class DialpadFragment extends Fragment
         DialpadKeyButton.OnPressedListener {
 
   private static final String TAG = "DialpadFragment";
+  private static final String PETAL_DIALPAD_SOUND = "petal_dialpad_sound";
   private static final String EMPTY_NUMBER = "";
   private static final char PAUSE = ',';
   private static final char WAIT = ';';
@@ -173,6 +177,11 @@ public class DialpadFragment extends Fragment
   private PopupMenu overflowPopupMenu;
   private View delete;
   private ToneGenerator toneGenerator;
+  private SoundPool customTonePool;
+  private String customTone;
+  private int customToneSample;
+  private int customToneStream;
+  private boolean customToneReady;
   private FloatingActionButtonController floatingActionButtonController;
   private FloatingActionButton floatingActionButton;
   private ListView dialpadChooser;
@@ -758,6 +767,7 @@ public class DialpadFragment extends Fragment
     // retrieve the DTMF tone play back setting.
     dTMFToneEnabled =
         Settings.System.getInt(contentResolver, Settings.System.DTMF_TONE_WHEN_DIALING, 1) == 1;
+    configureCustomTone(contentResolver);
 
     pressedDialpadKeys.clear();
 
@@ -820,6 +830,7 @@ public class DialpadFragment extends Fragment
         toneGenerator = null;
       }
     }
+    releaseCustomTone();
 
     if (clearDigitsOnStop) {
       clearDigitsOnStop = false;
@@ -1207,36 +1218,29 @@ public class DialpadFragment extends Fragment
     playTone(tone, TONE_LENGTH_MS);
   }
 
-  /**
-   * Play the specified tone for the specified milliseconds
-   *
-   * <p>The tone is played locally, using the audio stream for phone calls. Tones are played only if
-   * the "Audible touch tones" user preference is checked, and are NOT played if the device is in
-   * silent mode.
-   *
-   * <p>The tone length can be -1, meaning "keep playing the tone." If the caller does so, it should
-   * call stopTone() afterward.
-   *
-   * @param tone a tone code from {@link ToneGenerator}
-   * @param durationMs tone length.
-   */
+  // play locally; actual call digits still go through telecom
   private void playTone(int tone, int durationMs) {
     // if local tone playback is disabled, just return.
     if (!dTMFToneEnabled) {
       return;
     }
 
-    // Also do nothing if the phone is in silent mode.
-    // We need to re-check the ringer mode for *every* playTone()
-    // call, rather than keeping a local flag that's updated in
-    // onResume(), since it's possible to toggle silent mode without
-    // leaving the current activity (via the ENDCALL-longpress menu.)
+    // silent mode can flip mid-dial, check the bloody thing each time
     AudioManager audioManager =
         (AudioManager) getActivity().getSystemService(Context.AUDIO_SERVICE);
     int ringerMode = audioManager.getRingerMode();
     if ((ringerMode == AudioManager.RINGER_MODE_SILENT)
         || (ringerMode == AudioManager.RINGER_MODE_VIBRATE)) {
       return;
+    }
+
+    if (customTone != null) {
+      if (customTone.isEmpty()) return;
+      if (customToneReady && customTonePool != null) {
+        customTonePool.stop(customToneStream);
+        customToneStream = customTonePool.play(customToneSample, 0.8f, 0.8f, 1, 0, 1f);
+        return;
+      }
     }
 
     synchronized (toneGeneratorLock) {
@@ -1256,6 +1260,10 @@ public class DialpadFragment extends Fragment
     if (!dTMFToneEnabled) {
       return;
     }
+    if (customTonePool != null) {
+      customTonePool.stop(customToneStream);
+      customToneStream = 0;
+    }
     synchronized (toneGeneratorLock) {
       if (toneGenerator == null) {
         LogUtil.w("DialpadFragment.stopTone", "mToneGenerator == null");
@@ -1263,6 +1271,35 @@ public class DialpadFragment extends Fragment
       }
       toneGenerator.stopTone();
     }
+  }
+
+  private void configureCustomTone(ContentResolver resolver) {
+    releaseCustomTone();
+    customTone = Settings.System.getString(resolver, PETAL_DIALPAD_SOUND);
+    if (customTone == null || customTone.isEmpty()) return;
+    SoundPool pool = new SoundPool.Builder().setMaxStreams(1)
+        .setAudioAttributes(new AudioAttributes.Builder()
+            .setLegacyStreamType(DIAL_TONE_STREAM_TYPE).build())
+        .build();
+    customTonePool = pool;
+    pool.setOnLoadCompleteListener((loaded, sampleId, status) -> {
+      if (customTonePool == loaded && sampleId == customToneSample) {
+        customToneReady = status == 0;
+      }
+    });
+    try (AssetFileDescriptor afd = resolver.openAssetFileDescriptor(Uri.parse(customTone), "r")) {
+      if (afd != null) customToneSample = pool.load(afd, 1);
+    } catch (Exception e) {
+      LogUtil.w(TAG, "Custom dialpad sound unavailable: %s", e);
+    }
+  }
+
+  private void releaseCustomTone() {
+    if (customTonePool != null) customTonePool.release();
+    customTonePool = null;
+    customToneSample = 0;
+    customToneStream = 0;
+    customToneReady = false;
   }
 
   /**
